@@ -1,0 +1,170 @@
+name: Sync Fork with Upstream
+
+on:
+  schedule:
+    # Run daily at 05:00 UTC (1 hour before patch.yml at 06:00 UTC)
+    - cron: '0 5 * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Show what would change without committing or pushing"
+        type: boolean
+        required: false
+        default: false
+      upstream_repo:
+        description: "Upstream GitHub repository (owner/repo)"
+        type: string
+        required: false
+        default: 'RookieEnough/Morphe-AutoBuilds'
+      upstream_branch:
+        description: "Upstream branch to sync from"
+        type: string
+        required: false
+        default: 'main'
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    name: Sync with Upstream
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Fork
+        uses: actions/checkout@v4
+        with:
+          # Full history is required for a clean merge against upstream.
+          fetch-depth: 0
+          # Use a PAT (repo + workflow scope) in SYNC_TOKEN if upstream modifies
+          # files under .github/workflows/; default GITHUB_TOKEN cannot push them.
+          token: ${{ secrets.SYNC_TOKEN || secrets.GITHUB_TOKEN }}
+
+      - name: Fetch Upstream
+        env:
+          UPSTREAM_REPO: ${{ inputs.upstream_repo || 'RookieEnough/Morphe-AutoBuilds' }}
+          UPSTREAM_BRANCH: ${{ inputs.upstream_branch || 'main' }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git" || \
+            git remote set-url upstream "https://github.com/${UPSTREAM_REPO}.git"
+          git fetch upstream "${UPSTREAM_BRANCH}"
+
+      - name: Check for Upstream Updates
+        id: check
+        env:
+          UPSTREAM_BRANCH: ${{ inputs.upstream_branch || 'main' }}
+        run: |
+          BEHIND=$(git rev-list --count HEAD..upstream/${UPSTREAM_BRANCH})
+          echo "Commits behind upstream/${UPSTREAM_BRANCH}: ${BEHIND}"
+          echo "behind=${BEHIND}" >> "$GITHUB_OUTPUT"
+          if [ "$BEHIND" -eq 0 ]; then
+            echo "Already up to date with upstream."
+          else
+            echo "Incoming commits:"
+            git log --oneline HEAD..upstream/${UPSTREAM_BRANCH} | head -n 30
+          fi
+
+      - name: Merge Upstream and Retain Fork Changes
+        if: steps.check.outputs.behind != '0'
+        id: merge
+        env:
+          UPSTREAM_BRANCH: ${{ inputs.upstream_branch || 'main' }}
+          FORK_GITLAB_PROJECT_ID: "90565911"
+        run: |
+          # Files owned by this fork — upstream updates will NOT overwrite them.
+          KEEP_PATHS=(
+            "patch-config.json"
+            "arch-config.json"
+            ".github/workflows/sync-upstream.yml"
+          )
+
+          echo "Merging upstream/${UPSTREAM_BRANCH} (preferring upstream on shared files)..."
+          # Perform merge without committing so we can restore fork-owned files
+          # and rewrite the hardcoded GitLab project ID before committing.
+          git merge --no-commit --no-ff -X theirs "upstream/${UPSTREAM_BRANCH}" || true
+
+          # Remove any unmerged conflicts in favor of upstream first, except KEEP_PATHS.
+          if git ls-files -u | grep -q .; then
+            echo "Resolving remaining unmerged entries..."
+            git ls-files -u | cut -f2 | sort -u | while read -r f; do
+              git checkout --theirs -- "$f" 2>/dev/null || git rm -f -- "$f"
+            done
+          fi
+
+          # Restore fork-owned files so only the listed apps/arches are retained.
+          for path in "${KEEP_PATHS[@]}"; do
+            if git cat-file -e "HEAD:${path}" 2>/dev/null; then
+              echo "Retaining fork version of: ${path}"
+              git checkout HEAD -- "${path}"
+            fi
+          done
+
+          # Rewrite any upstream hardcoded numeric GitLab project ID in workflows
+          # so builds always publish to SK4G/community-builds (project 90565911).
+          python3 - <<'PY'
+          import os, pathlib, re
+
+          fork_id = os.environ["FORK_GITLAB_PROJECT_ID"]
+          pattern = re.compile(r'(GITLAB_PROJECT_ID:\s*)"?\d+"?')
+
+          wf_dir = pathlib.Path(".github/workflows")
+          for wf in sorted(wf_dir.glob("*.yml")):
+              if wf.name == "sync-upstream.yml":
+                  continue
+              text = wf.read_text(encoding="utf-8")
+              new_text, count = pattern.subn(rf'\1"{fork_id}"', text)
+              if count:
+                  wf.write_text(new_text, encoding="utf-8")
+                  print(f"Updated {count} GITLAB_PROJECT_ID reference(s) in {wf} -> {fork_id}")
+          PY
+
+          # Validate patch-config.json and arch-config.json are valid JSON.
+          python3 - <<'PY'
+          import json
+          with open("patch-config.json", encoding="utf-8") as f:
+              pc = json.load(f)
+          assert isinstance(pc.get("patch_list"), list), "patch_list must be a list"
+          print(f"Validated patch-config.json: {len(pc['patch_list'])} app(s) configured")
+          with open("arch-config.json", encoding="utf-8") as f:
+              ac = json.load(f)
+          assert isinstance(ac, list), "arch-config.json must be a list"
+          print(f"Validated arch-config.json: {len(ac)} override(s) configured")
+          PY
+
+          git add -A
+          echo "=== Diff summary vs HEAD ==="
+          git diff --cached --stat
+
+          if git diff --cached --quiet; then
+            echo "No net changes after retaining fork files."
+            echo "has_changes=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_changes=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check Workflow Changes
+        if: steps.check.outputs.behind != '0' && steps.merge.outputs.has_changes == 'true'
+        run: |
+          if git diff --cached --name-only | grep -q '^\.github/workflows/'; then
+            echo "::notice::Merge modifies .github/workflows/ — ensure SYNC_TOKEN secret (PAT with repo + workflow scope) is set."
+          fi
+
+      - name: Commit and Push (Skipped on Dry Run)
+        if: steps.check.outputs.behind != '0' && steps.merge.outputs.has_changes == 'true'
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
+          UPSTREAM_REPO: ${{ inputs.upstream_repo || 'RookieEnough/Morphe-AutoBuilds' }}
+          UPSTREAM_BRANCH: ${{ inputs.upstream_branch || 'main' }}
+        run: |
+          if [ "$DRY_RUN" = "true" ]; then
+            echo "Dry run enabled — showing staged file list and skipping commit/push:"
+            git diff --cached --name-status
+            git merge --abort || git reset --hard HEAD
+            exit 0
+          fi
+
+          git commit -m "chore: sync with ${UPSTREAM_REPO}@${UPSTREAM_BRANCH} (retain fork config)"
+          git push origin HEAD
